@@ -1,0 +1,5 @@
+# This is an AUR source repository: PKGBUILD, .SRCINFO, units and helper files
+# are consumed by bash and makepkg on Linux. Keep them LF even when the repo is
+# cloned on Windows with core.autocrlf=true, otherwise sha256sums no longer
+# match the checked-out files.
+* text=auto eol=lf
