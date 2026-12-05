@@ -58,13 +58,32 @@ jobs:
 
           echo "update=true" >> "$GITHUB_OUTPUT"
 
-      - name: Update PKGBUILD + SHA256 + depends
+      - name: Update PKGBUILD + SHA256 + sources + depends
         id: depends
         if: steps.check.outputs.update == 'true' || github.event_name == 'workflow_dispatch'
         run: |
-          set -e
+          set -euo pipefail
 
           VERSION="${{ steps.release.outputs.version }}"
+          FILENAME="Polaris-arch-x86_64-${VERSION}.pkg.tar.zst"
+          URL="https://github.com/papi-ux/polaris/releases/download/v${VERSION}/Polaris-arch-x86_64.pkg.tar.zst"
+
+          # Helper scripts and units that upstream's release asset does not
+          # contain. The scripts are taken from the same tag as the release
+          # asset, so the packaged helpers cannot drift from the packaged
+          # binary's expectations.
+          SCRIPTS=(
+            polaris-gamescope-idle.sh
+            polaris-wait-gamescope.sh
+            polaris-seed-config.sh
+            polaris-start.sh.in
+          )
+          LOCAL_ASSETS=(
+            polaris-gamescope-idle.service
+            polaris-gamescope.service
+            polaris.conf.gamescope-stream.example
+            README.gamescope
+          )
 
           sed -i "s/^pkgver=.*/pkgver=$VERSION/" PKGBUILD
 
@@ -78,25 +97,75 @@ jobs:
           # Download the actual release asset so we can hash it.
           # Do NOT use sha256sums=('SKIP'), since that disables integrity
           # verification entirely.
-          FILENAME="Polaris-arch-x86_64-${VERSION}.pkg.tar.zst"
-          URL="https://github.com/papi-ux/polaris/releases/download/v${VERSION}/Polaris-arch-x86_64.pkg.tar.zst"
+          mkdir -p "$RUNNER_TEMP/src"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/src/$FILENAME" "$URL"
+          RELEASE_SHA=$(sha256sum "$RUNNER_TEMP/src/$FILENAME" | awk '{print $1}')
 
-          curl -fL --retry 3 -o "$FILENAME" "$URL"
+          # Fail loudly if upstream moves or drops a helper script, rather than
+          # shipping a package whose units point at nothing.
+          for script in "${SCRIPTS[@]}"; do
+            if ! curl -fsSL --retry 3 -o "$RUNNER_TEMP/src/$script" \
+              "https://raw.githubusercontent.com/papi-ux/polaris/v${VERSION}/scripts/install/lib/$script"; then
+              echo "::error::scripts/install/lib/$script is missing from tag v${VERSION}."
+              echo "::error::Update SCRIPTS in this workflow and the source= list in PKGBUILD before releasing."
+              exit 1
+            fi
+          done
 
-          SHA256=$(sha256sum "$FILENAME" | awk '{print $1}')
+          # ---------------------------------------------------------------
+          # Regenerate the source=() / noextract=() / sha256sums=() block.
+          # ---------------------------------------------------------------
+          #
+          # The block is delimited by markers in PKGBUILD. Everything between
+          # them is generated, so this replaces it wholesale instead of
+          # depending on a sed expression matching one exact line. Versioned
+          # source filenames prevent AUR helpers from reusing a stale cached
+          # source from a previous pkgver.
+          BLOCK="$RUNNER_TEMP/source-block"
+          {
+            printf 'source=(\n'
+            printf '  "Polaris-arch-x86_64-${pkgver}.pkg.tar.zst::https://github.com/papi-ux/polaris/releases/download/v${pkgver}/Polaris-arch-x86_64.pkg.tar.zst"\n'
+            for script in "${SCRIPTS[@]}"; do
+              printf '  "%s::https://raw.githubusercontent.com/papi-ux/polaris/v${pkgver}/scripts/install/lib/%s"\n' \
+                "$script" "$script"
+            done
+            for asset in "${LOCAL_ASSETS[@]}"; do
+              printf '  "%s"\n' "$asset"
+            done
+            printf ')\n'
+            printf 'noextract=("Polaris-arch-x86_64-${pkgver}.pkg.tar.zst")\n'
+            printf 'sha256sums=(\n'
+            printf "  '%s'\n" "$RELEASE_SHA"
+            for script in "${SCRIPTS[@]}"; do
+              printf "  '%s'\n" "$(sha256sum "$RUNNER_TEMP/src/$script" | awk '{print $1}')"
+            done
+            for asset in "${LOCAL_ASSETS[@]}"; do
+              printf "  '%s'\n" "$(sha256sum "$asset" | awk '{print $1}')"
+            done
+            printf ')\n'
+          } > "$BLOCK"
 
-          sed -i "s|^sha256sums=.*|sha256sums=('$SHA256')|" PKGBUILD
+          awk -v block="$BLOCK" '
+            /^# >>> BEGIN generated sources/ {
+              print
+              while ((getline line < block) > 0) print line
+              close(block)
+              skip = 1
+              next
+            }
+            /^# <<< END generated sources/ { skip = 0 }
+            skip != 1 { print }
+          ' PKGBUILD > PKGBUILD.new
+          mv PKGBUILD.new PKGBUILD
 
-          # Update the source filename to match.
-          # Versioned filenames prevent AUR helpers from reusing a stale
-          # cached source from a previous pkgver.
-          sed -i "s|^source=(.*|source=(\"${FILENAME}::${URL}\")|" PKGBUILD
+          echo "Generated source block:"
+          sed -n '/BEGIN generated sources/,/END generated sources/p' PKGBUILD
 
-          sed -i "s|^noextract=(.*|noextract=(\"${FILENAME}\")|" PKGBUILD
-
-          # Match the FULL quoted argument so we don't leave behind an
-          # extra quote when replacing the extraction filename.
-          sed -i "s|bsdtar -xf \"[^\"]*\.pkg\.tar\.zst\"|bsdtar -xf \"${FILENAME}\"|" PKGBUILD
+          # Guard against a malformed block reaching the AUR.
+          if ! bash -n PKGBUILD; then
+            echo "::error::Generated PKGBUILD is not valid shell."
+            exit 1
+          fi
 
           # ---------------------------------------------------------------
           # Sync depends=() from upstream metadata
@@ -119,7 +188,7 @@ jobs:
 
           # GNU tar on ubuntu-latest supports .tar.zst archives.
           # Extract only the .PKGINFO file and collect all `depend =` entries.
-          UPSTREAM_DEPS=$(tar -xOf "$FILENAME" .PKGINFO |
+          UPSTREAM_DEPS=$(tar -xOf "$RUNNER_TEMP/src/$FILENAME" .PKGINFO |
             sed -n 's/^depend = //p')
 
           if [ -z "$UPSTREAM_DEPS" ]; then
@@ -206,7 +275,7 @@ jobs:
 
       - name: Clean workspace
         run: |
-          rm -f Polaris-arch-x86_64-*.pkg.tar.zst || true
+          rm -rf "$RUNNER_TEMP/src" "$RUNNER_TEMP/source-block" || true
           git clean -fdx
 
       - name: Deploy to AUR
@@ -217,6 +286,10 @@ jobs:
           pkgbuild: ./PKGBUILD
           assets: |
             polaris-gamestream-bin.install
+            polaris-gamescope-idle.service
+            polaris-gamescope.service
+            polaris.conf.gamescope-stream.example
+            README.gamescope
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           commit_username: ${{ secrets.AUR_COMMIT_USERNAME }}
           commit_email: ${{ secrets.AUR_COMMIT_EMAIL }}

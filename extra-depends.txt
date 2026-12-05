@@ -8,7 +8,13 @@
 # deduped by `sort -u`).
 #
 # One package name per line. Lines starting with # are ignored.
- 
+
 # Needed for `polaris --setup-host` (tray icon) -- upstream's .PKGINFO
 # does not declare it, confirmed via user bug report on 1.4.7.
 libayatana-appindicator
+
+# flock(1): used by the Gamescope Stream helpers shipped from
+# scripts/install (polaris-gamescope-idle, polaris-wait-gamescope) to
+# serialise gamescope-0 ownership. In base, but declared because the shipped
+# scripts exec it directly.
+util-linux
