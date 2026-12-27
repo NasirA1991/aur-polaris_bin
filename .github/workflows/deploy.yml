@@ -40,6 +40,13 @@ jobs:
 
           echo "version=$CLEAN_VERSION" >> "$GITHUB_OUTPUT"
 
+          # GitHub publishes a sha256 digest for every release asset. Capture
+          # it so a silent upstream re-upload (same tag, replaced asset) is
+          # noticed even though the version number did not change.
+          ASSET_DIGEST=$(echo "$JSON" | jq -r \
+            '.assets[]? | select(.name == "Polaris-arch-x86_64.pkg.tar.zst") | .digest // empty')
+          echo "asset_digest=$ASSET_DIGEST" >> "$GITHUB_OUTPUT"
+
       - name: Check if update is needed
         id: check
         run: |
@@ -47,16 +54,45 @@ jobs:
 
           CURRENT=$(grep -Po '^pkgver=\K.*' PKGBUILD)
           LATEST="${{ steps.release.outputs.version }}"
+          ASSET_DIGEST="${{ steps.release.outputs.asset_digest }}"
+
+          # First sha256sums entry is the release asset.
+          CURRENT_SHA=$(awk '/^sha256sums=\(/{f=1;next} f&&/^\)/{exit} f{print; exit}' PKGBUILD | tr -d "' ")
+
+          ASSET_SHA="${ASSET_DIGEST#sha256:}"
+          if [ -z "$ASSET_SHA" ]; then
+            # Older API responses carry no digest; hash the asset directly.
+            echo "No digest in API response, downloading asset to compare..."
+            curl -fL --retry 3 -o "$RUNNER_TEMP/asset-check" \
+              "https://github.com/papi-ux/polaris/releases/download/v${LATEST}/Polaris-arch-x86_64.pkg.tar.zst"
+            ASSET_SHA=$(sha256sum "$RUNNER_TEMP/asset-check" | awk '{print $1}')
+            rm -f "$RUNNER_TEMP/asset-check"
+          fi
 
           echo "current=$CURRENT"
           echo "latest=$LATEST"
+          echo "current_sha=$CURRENT_SHA"
+          echo "asset_sha=$ASSET_SHA"
 
-          if [ "$CURRENT" = "$LATEST" ]; then
-            echo "update=false" >> "$GITHUB_OUTPUT"
+          if [ "$CURRENT" != "$LATEST" ]; then
+            echo "update=true" >> "$GITHUB_OUTPUT"
+            echo "version_changed=true" >> "$GITHUB_OUTPUT"
+            echo "asset_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          echo "update=true" >> "$GITHUB_OUTPUT"
+          if [ -n "$ASSET_SHA" ] && [ "$ASSET_SHA" != "$CURRENT_SHA" ]; then
+            echo "::warning::Same pkgver ($LATEST) but release asset hash changed."
+            echo "::warning::Upstream re-uploaded the asset; repackaging."
+            echo "update=true" >> "$GITHUB_OUTPUT"
+            echo "version_changed=false" >> "$GITHUB_OUTPUT"
+            echo "asset_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "update=false" >> "$GITHUB_OUTPUT"
+          echo "version_changed=false" >> "$GITHUB_OUTPUT"
+          echo "asset_changed=false" >> "$GITHUB_OUTPUT"
 
       - name: Update PKGBUILD + SHA256 + sources + depends
         id: depends
@@ -87,11 +123,18 @@ jobs:
 
           sed -i "s/^pkgver=.*/pkgver=$VERSION/" PKGBUILD
 
-          # Only reset pkgrel to 1 on a genuine upstream version bump.
-          # A manual workflow_dispatch can therefore be used for a
-          # packaging-only change without resetting pkgrel.
-          if [ "${{ steps.check.outputs.update }}" = "true" ]; then
+          # Reset pkgrel to 1 on a genuine upstream version bump. On a silent
+          # upstream re-upload (same pkgver, different asset hash) bump pkgrel
+          # instead so users actually pick up the refreshed build. A manual
+          # workflow_dispatch can still be used for a packaging-only change
+          # without resetting pkgrel.
+          VERSION_CHANGED="${{ steps.check.outputs.version_changed }}"
+          ASSET_CHANGED="${{ steps.check.outputs.asset_changed }}"
+          if [ "$VERSION_CHANGED" = "true" ]; then
             sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+          elif [ "$ASSET_CHANGED" = "true" ]; then
+            CUR_REL=$(grep -Po '^pkgrel=\K.*' PKGBUILD)
+            sed -i "s/^pkgrel=.*/pkgrel=$((CUR_REL + 1))/" PKGBUILD
           fi
 
           # Download the actual release asset so we can hash it.
