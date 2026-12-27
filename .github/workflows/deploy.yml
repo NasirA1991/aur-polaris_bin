@@ -69,10 +69,39 @@ jobs:
             rm -f "$RUNNER_TEMP/asset-check"
           fi
 
+          # The helper scripts are fetched from the v${LATEST} tag. If upstream
+          # force-moves that tag, their contents can change without a new
+          # pkgver, so compare each one against its recorded sha256sums entry
+          # (indices 2..5, right after the release asset).
+          SCRIPT_NAMES=(
+            polaris-gamescope-idle.sh
+            polaris-wait-gamescope.sh
+            polaris-seed-config.sh
+            polaris-start.sh.in
+          )
+          DRIFT=false
+          for i in "${!SCRIPT_NAMES[@]}"; do
+            script="${SCRIPT_NAMES[$i]}"
+            expected=$(awk '/^sha256sums=\(/{f=1;next} f&&/^\)/{exit} f{print}' PKGBUILD \
+              | tr -d "' " | sed -n "$((i + 2))p")
+            if ! curl -fsSL --retry 3 -o "$RUNNER_TEMP/$script" \
+              "https://raw.githubusercontent.com/papi-ux/polaris/v${LATEST}/scripts/install/lib/$script"; then
+              echo "::warning::Helper script $script is missing at v${LATEST}."
+              DRIFT=true
+              continue
+            fi
+            actual=$(sha256sum "$RUNNER_TEMP/$script" | awk '{print $1}')
+            if [ "$expected" != "$actual" ]; then
+              echo "::warning::Helper script $script changed at v${LATEST}."
+              DRIFT=true
+            fi
+          done
+
           echo "current=$CURRENT"
           echo "latest=$LATEST"
           echo "current_sha=$CURRENT_SHA"
           echo "asset_sha=$ASSET_SHA"
+          echo "scripts_drift=$DRIFT"
 
           if [ "$CURRENT" != "$LATEST" ]; then
             echo "update=true" >> "$GITHUB_OUTPUT"
@@ -81,7 +110,16 @@ jobs:
             exit 0
           fi
 
-          if [ -n "$ASSET_SHA" ] && [ "$ASSET_SHA" != "$CURRENT_SHA" ]; then
+          if [ "$DRIFT" = "true" ]; then
+            echo "::warning::Same pkgver ($LATEST) but helper script hash changed."
+            echo "::warning::Upstream moved tag content; repackaging."
+            echo "update=true" >> "$GITHUB_OUTPUT"
+            echo "version_changed=false" >> "$GITHUB_OUTPUT"
+            echo "asset_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -n "$CURRENT_SHA" ] && [ -n "$ASSET_SHA" ] && [ "$ASSET_SHA" != "$CURRENT_SHA" ]; then
             echo "::warning::Same pkgver ($LATEST) but release asset hash changed."
             echo "::warning::Upstream re-uploaded the asset; repackaging."
             echo "update=true" >> "$GITHUB_OUTPUT"
